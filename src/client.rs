@@ -516,6 +516,9 @@ pub struct Client {
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
     pub(crate) app_state_syncing: Arc<Mutex<HashSet<WAPatchName>>>,
+    /// Serializes on-demand full contact snapshot syncs so concurrent readers
+    /// wait for an in-flight backfill instead of returning an empty contact list.
+    pub(crate) contacts_sync_lock: Arc<async_lock::Mutex<()>>,
     pub(crate) initial_keys_synced_notifier: Arc<event_listener::Event>,
     pub(crate) initial_app_state_keys_received: Arc<AtomicBool>,
 
@@ -901,6 +904,7 @@ impl Client {
             app_state_processor: async_lock::Mutex::new(None),
             app_state_key_requests: Arc::new(Mutex::new(HashMap::new())),
             app_state_syncing: Arc::new(Mutex::new(HashSet::new())),
+            contacts_sync_lock: Arc::new(async_lock::Mutex::new(())),
             initial_keys_synced_notifier: Arc::new(event_listener::Event::new()),
             initial_app_state_keys_received: Arc::new(AtomicBool::new(false)),
             prekey_upload_lock: Arc::new(async_lock::Mutex::new(())),
@@ -2663,6 +2667,33 @@ impl Client {
                 check_generation!();
 
                 client_clone.dispatch_connected();
+
+                // Backfill address-book contacts once for sessions paired before
+                // contact persistence existed.
+                let contacts_client = client_clone.clone();
+                let contacts_generation = task_generation;
+                client_clone.runtime.spawn(Box::pin(async move {
+                    if contacts_client.connection_generation.load(Ordering::SeqCst)
+                        != contacts_generation
+                    {
+                        return;
+                    }
+                    let backend = contacts_client.persistence_manager.backend();
+                    match backend.has_synced_contacts().await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Err(e) = contacts_client.ensure_contacts_synced().await {
+                                contacts_client.log_sync_error("contacts backfill sync", &e);
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                target: "Client/AppState",
+                                "Failed to check contacts sync state on reconnect: {e}"
+                            );
+                        }
+                    }
+                })).detach();
             }
         })).detach();
     }
@@ -2740,7 +2771,7 @@ impl Client {
             }
         }
 
-        let result = self.fetch_app_state_with_retry_inner(name).await;
+        let result = self.fetch_app_state_with_retry_inner(name, false).await;
 
         // Always remove from in-flight set when done
         self.app_state_syncing.lock().await.remove(&name);
@@ -2748,14 +2779,85 @@ impl Client {
         result
     }
 
-    async fn fetch_app_state_with_retry_inner(&self, name: WAPatchName) -> anyhow::Result<()> {
+    /// Ensures an initial full `critical_unblock_low` contact snapshot has been
+    /// persisted at least once, serializing concurrent callers so only one
+    /// snapshot fetch runs.
+    pub(crate) async fn ensure_contacts_synced(&self) -> anyhow::Result<()> {
+        if self
+            .persistence_manager
+            .backend()
+            .has_synced_contacts()
+            .await?
+        {
+            return Ok(());
+        }
+        let _guard = self.contacts_sync_lock.lock().await;
+        if self
+            .persistence_manager
+            .backend()
+            .has_synced_contacts()
+            .await?
+        {
+            return Ok(());
+        }
+        self.sync_contacts_snapshot_locked().await
+    }
+
+    /// Forces a full `critical_unblock_low` snapshot sync so persisted contacts
+    /// reflect the linked phone's address book (including upgrades of existing
+    /// paired sessions).
+    pub(crate) async fn sync_contacts_snapshot(&self) -> anyhow::Result<()> {
+        let _guard = self.contacts_sync_lock.lock().await;
+        self.sync_contacts_snapshot_locked().await
+    }
+
+    async fn sync_contacts_snapshot_locked(&self) -> anyhow::Result<()> {
+        if self.is_shutting_down() || !self.is_connected() || !self.is_logged_in() {
+            return Err(crate::request::IqError::NotConnected.into());
+        }
+
+        // Wait briefly if another task is already syncing CriticalUnblockLow,
+        // then claim the slot for our full snapshot fetch.
+        let mut waited = 0u32;
+        loop {
+            {
+                let mut syncing = self.app_state_syncing.lock().await;
+                if syncing.insert(WAPatchName::CriticalUnblockLow) {
+                    break;
+                }
+            }
+            if waited >= 100 || self.is_shutting_down() {
+                return Err(anyhow::anyhow!(
+                    "critical_unblock_low app state sync already in flight"
+                ));
+            }
+            waited += 1;
+            self.runtime.sleep(Duration::from_millis(50)).await;
+        }
+
+        let result = self
+            .fetch_app_state_with_retry_inner(WAPatchName::CriticalUnblockLow, true)
+            .await;
+
+        self.app_state_syncing
+            .lock()
+            .await
+            .remove(&WAPatchName::CriticalUnblockLow);
+
+        result
+    }
+
+    async fn fetch_app_state_with_retry_inner(
+        &self,
+        name: WAPatchName,
+        full_sync: bool,
+    ) -> anyhow::Result<()> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            // full_sync=false lets process_app_state_sync_task auto-detect:
+            // When full_sync=false, process_app_state_sync_task auto-detects:
             // version 0 → snapshot (full sync), version > 0 → incremental patches.
-            // Matches WA Web which only requests snapshot when version is undefined.
-            let res = self.process_app_state_sync_task(name, false).await;
+            let res = self.process_app_state_sync_task(name, full_sync).await;
             match res {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -2854,6 +2956,8 @@ impl Client {
         use wacore::appstate::patch_decode::CollectionSyncError;
         const MAX_ITERATIONS: usize = 5;
         let mut iteration = 0;
+        let mut contacts_snapshot_started = false;
+        let mut contacts_snapshot_clean = true;
 
         while !pending.is_empty() && iteration < MAX_ITERATIONS {
             iteration += 1;
@@ -3009,15 +3113,26 @@ impl Client {
                         Vec::new()
                     }
                 };
+                let has_missing_keys = !missing.is_empty();
                 self.request_missing_keys_with_dedup(missing).await;
 
                 // full_sync is true only when this collection had a snapshot
                 // (version was 0 before sync). This prevents server_sync-triggered
                 // incremental syncs from being incorrectly marked as full syncs.
                 let full_sync = was_snapshot.contains(&name);
-                for m in mutations {
-                    self.dispatch_app_state_mutation(&m, full_sync).await;
+                let snapshot_download_failed =
+                    list.snapshot_ref.is_some() && list.snapshot.is_none();
+                let had_snapshot = list.snapshot.is_some();
+                if name == WAPatchName::CriticalUnblockLow && full_sync {
+                    contacts_snapshot_started = true;
                 }
+                if name == WAPatchName::CriticalUnblockLow
+                    && (has_missing_keys || snapshot_download_failed)
+                {
+                    contacts_snapshot_clean = false;
+                }
+                self.apply_app_state_mutations(name, &mutations, full_sync, had_snapshot)
+                    .await;
 
                 // Save version
                 backend
@@ -3027,6 +3142,15 @@ impl Client {
                 // Check if this collection needs more patches
                 if list.has_more_patches {
                     needs_refetch.push(name);
+                } else if name == WAPatchName::CriticalUnblockLow
+                    && contacts_snapshot_started
+                    && contacts_snapshot_clean
+                    && let Err(e) = backend.set_contacts_synced(true).await
+                {
+                    warn!(
+                        target: "Client/AppState",
+                        "Failed to mark contacts synced after batched sync: {e}"
+                    );
                 }
 
                 debug!(
@@ -3070,6 +3194,7 @@ impl Client {
 
         let mut has_more = true;
         let mut want_snapshot = full_sync;
+        let mut snapshot_clean = full_sync;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
         const MAX_PAGINATION_ITERATIONS: u32 = 500;
@@ -3196,12 +3321,22 @@ impl Client {
                     Vec::new()
                 }
             };
+            let has_missing_keys = !missing.is_empty();
             self.request_missing_keys_with_dedup(missing).await;
 
-            for m in mutations {
-                debug!(target: "Client/AppState", "Dispatching mutation kind={} index_len={} full_sync={}", m.index.first().map(|s| s.as_str()).unwrap_or(""), m.index.len(), full_sync);
-                self.dispatch_app_state_mutation(&m, full_sync).await;
+            let snapshot_download_failed = list.snapshot_ref.is_some() && list.snapshot.is_none();
+            if snapshot_download_failed {
+                return Err(anyhow::anyhow!(
+                    "failed to download external app state snapshot for {name:?}"
+                ));
             }
+            if has_missing_keys {
+                snapshot_clean = false;
+            }
+
+            let had_snapshot = list.snapshot.is_some();
+            self.apply_app_state_mutations(name, &mutations, full_sync, had_snapshot)
+                .await;
 
             state = new_state;
             has_more = list.has_more_patches;
@@ -3211,6 +3346,13 @@ impl Client {
         }
 
         backend.set_version(name.as_str(), state.clone()).await?;
+        if name == WAPatchName::CriticalUnblockLow
+            && snapshot_clean
+            && !has_more
+            && !self.is_shutting_down()
+        {
+            backend.set_contacts_synced(true).await?;
+        }
 
         debug!(target: "Client/AppState", "Completed and saved app state sync for {:?} (final version={})", name, state.version);
         Ok(())
@@ -3330,10 +3472,87 @@ impl Client {
         Ok(())
     }
 
-    async fn dispatch_app_state_mutation(
+    pub(crate) async fn apply_app_state_mutations(
+        &self,
+        name: WAPatchName,
+        mutations: &[crate::appstate_sync::Mutation],
+        full_sync: bool,
+        had_snapshot: bool,
+    ) {
+        if name == WAPatchName::CriticalUnblockLow && had_snapshot {
+            let mut snapshot_contacts: HashMap<String, wacore::store::traits::StoredContact> =
+                HashMap::new();
+            let mut lid_pn_pairs: Vec<(String, String)> = Vec::new();
+            for m in mutations {
+                match extract_contact_mutation(m) {
+                    Some(ContactMutation::Upsert { contact, lid_pn }) => {
+                        if let Some(pair) = lid_pn {
+                            lid_pn_pairs.push(pair);
+                        }
+                        snapshot_contacts.insert(contact.jid.clone(), *contact);
+                    }
+                    Some(ContactMutation::Remove { jid }) => {
+                        snapshot_contacts.remove(&jid);
+                    }
+                    None => {}
+                }
+            }
+            for (lid, pn) in lid_pn_pairs {
+                if let Err(e) = self
+                    .add_lid_pn_mapping(&lid, &pn, crate::lid_pn_cache::LearningSource::Other)
+                    .await
+                {
+                    debug!(
+                        target: "Client/AppState",
+                        "Failed to persist LID-PN mapping from contact snapshot: {e}"
+                    );
+                }
+            }
+            let batch: Vec<_> = snapshot_contacts.into_values().collect();
+            if let Err(e) = self
+                .persistence_manager
+                .backend()
+                .replace_address_book_contacts(&batch)
+                .await
+            {
+                warn!(
+                    target: "Client/AppState",
+                    "Failed to persist contact snapshot ({} entries): {e}",
+                    batch.len()
+                );
+            }
+            for m in mutations {
+                debug!(
+                    target: "Client/AppState",
+                    "Dispatching mutation kind={} index_len={} full_sync={}",
+                    m.index.first().map(|s| s.as_str()).unwrap_or(""),
+                    m.index.len(),
+                    full_sync
+                );
+                self.dispatch_app_state_mutation_inner(m, full_sync, false)
+                    .await;
+            }
+            return;
+        }
+
+        for m in mutations {
+            debug!(
+                target: "Client/AppState",
+                "Dispatching mutation kind={} index_len={} full_sync={}",
+                m.index.first().map(|s| s.as_str()).unwrap_or(""),
+                m.index.len(),
+                full_sync
+            );
+            self.dispatch_app_state_mutation_inner(m, full_sync, true)
+                .await;
+        }
+    }
+
+    async fn dispatch_app_state_mutation_inner(
         &self,
         m: &crate::appstate_sync::Mutation,
         full_sync: bool,
+        persist_contact: bool,
     ) {
         use wacore::types::events::Event;
 
@@ -3363,6 +3582,82 @@ impl Client {
                 }
             } else {
                 warn!(target: "Client/AppState", "nct_salt_sync mutation missing salt in action value");
+            }
+            return;
+        }
+
+        // Address-book contacts — handles both Set and Remove for "contact" and "lid_contact".
+        if matches!(m.index[0].as_str(), "contact" | "lid_contact") {
+            let ts = m
+                .action_value
+                .as_ref()
+                .and_then(|v| v.timestamp)
+                .unwrap_or(0);
+            let time = wacore::time::from_millis_or_now(ts);
+            if persist_contact && let Some(change) = extract_contact_mutation(m) {
+                match change {
+                    ContactMutation::Upsert { contact, lid_pn } => {
+                        if let Some((lid, pn)) = lid_pn
+                            && let Err(e) = self
+                                .add_lid_pn_mapping(
+                                    &lid,
+                                    &pn,
+                                    crate::lid_pn_cache::LearningSource::Other,
+                                )
+                                .await
+                        {
+                            debug!(
+                                target: "Client/AppState",
+                                "Failed to persist LID-PN mapping from contact mutation: {e}"
+                            );
+                        }
+                        if let Err(e) = self
+                            .persistence_manager
+                            .backend()
+                            .upsert_contact(&contact)
+                            .await
+                        {
+                            warn!(
+                                target: "Client/AppState",
+                                "Failed to persist contact mutation: {e}"
+                            );
+                        }
+                    }
+                    ContactMutation::Remove { jid } => {
+                        if let Err(e) = self
+                            .persistence_manager
+                            .backend()
+                            .remove_address_book_contact(&jid)
+                            .await
+                        {
+                            warn!(
+                                target: "Client/AppState",
+                                "Failed to remove address-book contact: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
+                if let Some(raw_jid) = m.index.get(1)
+                    && let Ok(jid) = raw_jid.parse::<Jid>()
+                {
+                    self.core.event_bus.dispatch(Event::ContactRemoved(
+                        wacore::types::events::ContactRemoved {
+                            jid: jid.to_non_ad(),
+                            timestamp: time,
+                            from_full_sync: full_sync,
+                        },
+                    ));
+                }
+                return;
+            }
+            if m.index[0] == "contact" {
+                let _ = crate::features::chat_actions::dispatch_chat_mutation(
+                    &self.core.event_bus,
+                    m,
+                    full_sync,
+                );
             }
             return;
         }
@@ -3412,6 +3707,54 @@ impl Client {
             } else {
                 debug!(target: "Client/AppState", "Push name mutation received but name unchanged: '{}'", new_name);
             }
+        }
+    }
+
+    /// Persists an incoming peer's push name into the contacts table without
+    /// altering saved address-book fields.
+    pub(crate) async fn record_contact_push_name_from_message(
+        &self,
+        info: &wacore::types::message::MessageInfo,
+    ) {
+        if info.source.is_from_me {
+            return;
+        }
+        let push_name = info.push_name.trim();
+        if push_name.is_empty() {
+            return;
+        }
+        let sender = info.source.sender.to_non_ad();
+        if !sender.is_pn() && !sender.is_lid() {
+            return;
+        }
+        let alt = info.source.sender_alt.as_ref().map(|j| j.to_non_ad());
+        let pn_jid = if sender.is_pn() {
+            Some(sender.to_string())
+        } else {
+            alt.as_ref().filter(|j| j.is_pn()).map(ToString::to_string)
+        };
+        let lid_jid = if sender.is_lid() {
+            Some(sender.to_string())
+        } else {
+            alt.as_ref().filter(|j| j.is_lid()).map(ToString::to_string)
+        };
+        let updated_at = info.timestamp.timestamp();
+        if let Err(e) = self
+            .persistence_manager
+            .backend()
+            .update_contact_push_name(
+                &sender.to_string(),
+                pn_jid.as_deref(),
+                lid_jid.as_deref(),
+                push_name,
+                updated_at,
+            )
+            .await
+        {
+            debug!(
+                target: "Client/Contacts",
+                "Failed to persist contact push name from message: {e}"
+            );
         }
     }
 
@@ -4254,6 +4597,103 @@ fn fibonacci_backoff(attempt: u32) -> Duration {
     };
     let ms = (base as i64 + jitter).max(0) as u64;
     Duration::from_millis(ms)
+}
+
+enum ContactMutation {
+    Upsert {
+        contact: Box<wacore::store::traits::StoredContact>,
+        lid_pn: Option<(String, String)>,
+    },
+    Remove {
+        jid: String,
+    },
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_individual_jid(raw: &str) -> Option<Jid> {
+    let parsed = raw.parse::<Jid>().ok()?.to_non_ad();
+    (parsed.is_pn() || parsed.is_lid()).then_some(parsed)
+}
+
+fn extract_contact_mutation(m: &crate::appstate_sync::Mutation) -> Option<ContactMutation> {
+    let kind = m.index.first()?.as_str();
+    if !matches!(kind, "contact" | "lid_contact") {
+        return None;
+    }
+    let jid = parse_individual_jid(m.index.get(1)?)?;
+    if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
+        return Some(ContactMutation::Remove {
+            jid: jid.to_string(),
+        });
+    }
+    if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+        return None;
+    }
+
+    let action_value = m.action_value.as_ref()?;
+    let updated_at = action_value
+        .timestamp
+        .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts })
+        .unwrap_or_else(wacore::time::now_secs);
+
+    let (full_name, first_name, explicit_pn, explicit_lid) = match kind {
+        "contact" => {
+            let act = action_value.contact_action.as_ref()?;
+            let pn = act
+                .pn_jid
+                .as_deref()
+                .and_then(parse_individual_jid)
+                .filter(Jid::is_pn);
+            let lid = act
+                .lid_jid
+                .as_deref()
+                .and_then(parse_individual_jid)
+                .filter(Jid::is_lid);
+            (
+                non_empty_trimmed(act.full_name.as_deref()),
+                non_empty_trimmed(act.first_name.as_deref()),
+                pn,
+                lid,
+            )
+        }
+        "lid_contact" => {
+            let act = action_value.lid_contact_action.as_ref()?;
+            (
+                non_empty_trimmed(act.full_name.as_deref()),
+                non_empty_trimmed(act.first_name.as_deref()),
+                None,
+                None,
+            )
+        }
+        _ => return None,
+    };
+
+    let pn = explicit_pn.or_else(|| jid.is_pn().then(|| jid.clone()));
+    let lid = explicit_lid.or_else(|| jid.is_lid().then(|| jid.clone()));
+    let lid_pn = match (&lid, &pn) {
+        (Some(lid_jid), Some(pn_jid)) => Some((lid_jid.user.to_string(), pn_jid.user.to_string())),
+        _ => None,
+    };
+
+    Some(ContactMutation::Upsert {
+        contact: Box::new(wacore::store::traits::StoredContact {
+            jid: jid.to_string(),
+            pn_jid: pn.as_ref().map(ToString::to_string),
+            lid_jid: lid.as_ref().map(ToString::to_string),
+            full_name,
+            first_name,
+            push_name: None,
+            business_name: None,
+            in_address_book: true,
+            updated_at,
+        }),
+        lid_pn,
+    })
 }
 
 #[cfg(test)]
@@ -6629,5 +7069,132 @@ mod tests {
             client.shutdown_signal().is_fired(),
             "disconnect must also fire terminal"
         );
+    }
+
+    #[tokio::test]
+    async fn contact_mutations_persist_update_remove_and_snapshot_replace() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+
+        let set_alice = crate::appstate_sync::Mutation {
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            index: vec![
+                "contact".to_string(),
+                "628123456789@s.whatsapp.net".to_string(),
+            ],
+            index_mac: Vec::new(),
+            value_mac: Vec::new(),
+            action_value: Some(wa::SyncActionValue {
+                timestamp: Some(1_700_000_000_000),
+                contact_action: Some(wa::sync_action_value::ContactAction {
+                    full_name: Some("Alice Santoso".to_string()),
+                    first_name: Some("Alice".to_string()),
+                    lid_jid: Some("100000012345678@lid".to_string()),
+                    pn_jid: Some("628123456789@s.whatsapp.net".to_string()),
+                    save_on_primary_addressbook: Some(true),
+                    username: None,
+                }),
+                ..Default::default()
+            }),
+        };
+        let set_bob = crate::appstate_sync::Mutation {
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            index: vec!["lid_contact".to_string(), "100000099999999@lid".to_string()],
+            index_mac: Vec::new(),
+            value_mac: Vec::new(),
+            action_value: Some(wa::SyncActionValue {
+                timestamp: Some(1_700_000_001_000),
+                lid_contact_action: Some(wa::sync_action_value::LidContactAction {
+                    full_name: Some("Bob LID".to_string()),
+                    first_name: Some("Bob".to_string()),
+                    username: None,
+                }),
+                ..Default::default()
+            }),
+        };
+
+        client
+            .apply_app_state_mutations(
+                WAPatchName::CriticalUnblockLow,
+                &[set_alice.clone(), set_bob.clone()],
+                true,
+                true,
+            )
+            .await;
+
+        // Also record a peer push_name on Alice; later snapshot / removal must preserve it.
+        backend
+            .update_contact_push_name(
+                "628123456789@s.whatsapp.net",
+                Some("628123456789@s.whatsapp.net"),
+                None,
+                "AliceP",
+                1_700_000_002,
+            )
+            .await
+            .expect("update push name");
+
+        let contacts = backend.get_all_contacts().await.expect("get contacts");
+        assert_eq!(contacts.len(), 2);
+        let alice = contacts
+            .iter()
+            .find(|c| c.jid == "628123456789@s.whatsapp.net")
+            .expect("alice stored");
+        assert_eq!(alice.full_name.as_deref(), Some("Alice Santoso"));
+        assert_eq!(alice.push_name.as_deref(), Some("AliceP"));
+        assert_eq!(alice.lid_jid.as_deref(), Some("100000012345678@lid"));
+        assert!(alice.in_address_book);
+
+        // Removing Bob (address-book-only) deletes the row completely.
+        let remove_bob = crate::appstate_sync::Mutation {
+            operation: wa::syncd_mutation::SyncdOperation::Remove,
+            index: vec!["lid_contact".to_string(), "100000099999999@lid".to_string()],
+            index_mac: Vec::new(),
+            value_mac: Vec::new(),
+            action_value: None,
+        };
+        client
+            .apply_app_state_mutations(WAPatchName::CriticalUnblockLow, &[remove_bob], false, false)
+            .await;
+
+        let contacts = backend.get_all_contacts().await.expect("get contacts");
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].jid, "628123456789@s.whatsapp.net");
+
+        // Removing Alice clears address-book fields while preserving her observed push_name.
+        let remove_alice = crate::appstate_sync::Mutation {
+            operation: wa::syncd_mutation::SyncdOperation::Remove,
+            index: vec![
+                "contact".to_string(),
+                "628123456789@s.whatsapp.net".to_string(),
+            ],
+            index_mac: Vec::new(),
+            value_mac: Vec::new(),
+            action_value: None,
+        };
+        client
+            .apply_app_state_mutations(
+                WAPatchName::CriticalUnblockLow,
+                &[remove_alice],
+                false,
+                false,
+            )
+            .await;
+
+        let contacts = backend.get_all_contacts().await.expect("get contacts");
+        assert_eq!(contacts.len(), 1);
+        assert!(contacts[0].full_name.is_none());
+        assert!(!contacts[0].in_address_book);
+        assert_eq!(contacts[0].push_name.as_deref(), Some("AliceP"));
+
+        // Re-applying a snapshot replaces address book cleanly while preserving push_name.
+        client
+            .apply_app_state_mutations(WAPatchName::CriticalUnblockLow, &[set_alice], true, true)
+            .await;
+        let contacts = backend.get_all_contacts().await.expect("get contacts");
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].full_name.as_deref(), Some("Alice Santoso"));
+        assert_eq!(contacts[0].push_name.as_deref(), Some("AliceP"));
+        assert!(contacts[0].in_address_book);
     }
 }

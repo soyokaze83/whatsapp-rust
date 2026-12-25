@@ -1201,6 +1201,27 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn clear_app_state_mutation_macs_for_device(
+        &self,
+        name: &str,
+        device_id: i32,
+    ) -> Result<()> {
+        let name = name.to_string();
+        self.with_retry("clear_app_state_mutation_macs", || {
+            let name = name.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::delete(
+                    app_state_mutation_macs::table
+                        .filter(app_state_mutation_macs::name.eq(&name))
+                        .filter(app_state_mutation_macs::device_id.eq(device_id)),
+                )
+                .execute(conn)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     pub async fn get_app_state_mutation_mac_for_device(
         &self,
         name: &str,
@@ -1757,6 +1778,11 @@ impl AppSyncStore for SqliteStore {
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
         self.delete_app_state_mutation_macs_for_device(name, index_macs, self.device_id)
+            .await
+    }
+
+    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        self.clear_app_state_mutation_macs_for_device(name, self.device_id)
             .await
     }
 
@@ -2519,6 +2545,419 @@ impl ProtocolStore for SqliteStore {
         .await
         .map_err(|e| StoreError::Database(Box::new(e)))?
     }
+
+    async fn upsert_contacts(&self, entries: &[StoredContact]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let entries: Arc<Vec<StoredContact>> = Arc::new(entries.to_vec());
+        self.with_retry("upsert_contacts", move || {
+            let entries = Arc::clone(&entries);
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    upsert_contacts_in_tx(conn, device_id, &entries)
+                })
+            })
+        })
+        .await
+    }
+
+    async fn replace_address_book_contacts(&self, entries: &[StoredContact]) -> Result<()> {
+        let device_id = self.device_id;
+        let entries: Arc<Vec<StoredContact>> = Arc::new(entries.to_vec());
+        self.with_retry("replace_address_book_contacts", move || {
+            let entries = Arc::clone(&entries);
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    diesel::update(contacts::table.filter(contacts::device_id.eq(device_id)))
+                        .set((
+                            contacts::in_address_book.eq(0),
+                            contacts::full_name.eq(None::<String>),
+                            contacts::first_name.eq(None::<String>),
+                        ))
+                        .execute(conn)?;
+                    diesel::delete(
+                        contacts::table
+                            .filter(contacts::device_id.eq(device_id))
+                            .filter(contacts::in_address_book.eq(0))
+                            .filter(contacts::push_name.is_null())
+                            .filter(contacts::business_name.is_null()),
+                    )
+                    .execute(conn)?;
+                    upsert_contacts_in_tx(conn, device_id, &entries)
+                })
+            })
+        })
+        .await
+    }
+
+    async fn update_contact_push_name(
+        &self,
+        jid: &str,
+        pn_jid: Option<&str>,
+        lid_jid: Option<&str>,
+        push_name: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let device_id = self.device_id;
+        let jid = jid.to_string();
+        let pn_jid = pn_jid.map(ToOwned::to_owned);
+        let lid_jid = lid_jid.map(ToOwned::to_owned);
+        let push_name = push_name.to_string();
+        self.with_retry("update_contact_push_name", move || {
+            let jid = jid.clone();
+            let pn_jid = pn_jid.clone();
+            let lid_jid = lid_jid.clone();
+            let push_name = push_name.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    type ExistingRow = (
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        i32,
+                    );
+                    let existing: Option<ExistingRow> = contacts::table
+                        .select((
+                            contacts::pn_jid,
+                            contacts::lid_jid,
+                            contacts::full_name,
+                            contacts::first_name,
+                            contacts::business_name,
+                            contacts::in_address_book,
+                        ))
+                        .filter(contacts::jid.eq(&jid))
+                        .filter(contacts::device_id.eq(device_id))
+                        .first(conn)
+                        .optional()?;
+                    let (pn, lid, full_name, first_name, business_name, in_address_book) =
+                        match existing {
+                            Some((ex_pn, ex_lid, full_name, first_name, business_name, in_ab)) => (
+                                pn_jid.or(ex_pn),
+                                lid_jid.or(ex_lid),
+                                full_name,
+                                first_name,
+                                business_name,
+                                in_ab,
+                            ),
+                            None => (pn_jid, lid_jid, None, None, None, 0),
+                        };
+                    diesel::replace_into(contacts::table)
+                        .values((
+                            contacts::jid.eq(&jid),
+                            contacts::pn_jid.eq(pn.as_deref()),
+                            contacts::lid_jid.eq(lid.as_deref()),
+                            contacts::full_name.eq(full_name.as_deref()),
+                            contacts::first_name.eq(first_name.as_deref()),
+                            contacts::push_name.eq(Some(push_name.as_str())),
+                            contacts::business_name.eq(business_name.as_deref()),
+                            contacts::in_address_book.eq(in_address_book),
+                            contacts::device_id.eq(device_id),
+                            contacts::updated_at.eq(updated_at),
+                        ))
+                        .execute(conn)?;
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn update_contact_business_name(
+        &self,
+        jid: &str,
+        business_name: Option<&str>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let device_id = self.device_id;
+        let jid = jid.to_string();
+        let business_name = business_name.map(ToOwned::to_owned);
+        self.with_retry("update_contact_business_name", move || {
+            let jid = jid.clone();
+            let business_name = business_name.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    if let Some(name) = business_name {
+                        type ExistingRow = (
+                            Option<String>,
+                            Option<String>,
+                            Option<String>,
+                            Option<String>,
+                            Option<String>,
+                            i32,
+                        );
+                        let existing: Option<ExistingRow> = contacts::table
+                            .select((
+                                contacts::pn_jid,
+                                contacts::lid_jid,
+                                contacts::full_name,
+                                contacts::first_name,
+                                contacts::push_name,
+                                contacts::in_address_book,
+                            ))
+                            .filter(contacts::jid.eq(&jid))
+                            .filter(contacts::device_id.eq(device_id))
+                            .first(conn)
+                            .optional()?;
+                        let (pn, lid, full_name, first_name, push_name, in_address_book) =
+                            existing.unwrap_or((None, None, None, None, None, 0));
+                        diesel::replace_into(contacts::table)
+                            .values((
+                                contacts::jid.eq(&jid),
+                                contacts::pn_jid.eq(pn.as_deref()),
+                                contacts::lid_jid.eq(lid.as_deref()),
+                                contacts::full_name.eq(full_name.as_deref()),
+                                contacts::first_name.eq(first_name.as_deref()),
+                                contacts::push_name.eq(push_name.as_deref()),
+                                contacts::business_name.eq(Some(name.as_str())),
+                                contacts::in_address_book.eq(in_address_book),
+                                contacts::device_id.eq(device_id),
+                                contacts::updated_at.eq(updated_at),
+                            ))
+                            .execute(conn)?;
+                    } else {
+                        diesel::update(
+                            contacts::table
+                                .filter(contacts::jid.eq(&jid))
+                                .filter(contacts::device_id.eq(device_id)),
+                        )
+                        .set((
+                            contacts::business_name.eq(None::<String>),
+                            contacts::updated_at.eq(updated_at),
+                        ))
+                        .execute(conn)?;
+                        diesel::delete(
+                            contacts::table
+                                .filter(contacts::jid.eq(&jid))
+                                .filter(contacts::device_id.eq(device_id))
+                                .filter(contacts::in_address_book.eq(0))
+                                .filter(contacts::push_name.is_null())
+                                .filter(contacts::business_name.is_null()),
+                        )
+                        .execute(conn)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn remove_address_book_contact(&self, jid: &str) -> Result<()> {
+        let device_id = self.device_id;
+        let jid = jid.to_string();
+        self.with_retry("remove_address_book_contact", move || {
+            let jid = jid.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    diesel::update(
+                        contacts::table
+                            .filter(contacts::jid.eq(&jid))
+                            .filter(contacts::device_id.eq(device_id)),
+                    )
+                    .set((
+                        contacts::in_address_book.eq(0),
+                        contacts::full_name.eq(None::<String>),
+                        contacts::first_name.eq(None::<String>),
+                    ))
+                    .execute(conn)?;
+                    diesel::delete(
+                        contacts::table
+                            .filter(contacts::jid.eq(&jid))
+                            .filter(contacts::device_id.eq(device_id))
+                            .filter(contacts::in_address_book.eq(0))
+                            .filter(contacts::push_name.is_null())
+                            .filter(contacts::business_name.is_null()),
+                    )
+                    .execute(conn)?;
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn get_all_contacts(&self) -> Result<Vec<StoredContact>> {
+        let pool = self.pool.clone();
+        let device_id = self.device_id;
+        tokio::task::spawn_blocking(move || -> Result<Vec<StoredContact>> {
+            let mut conn = pool
+                .get()
+                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            type ContactRow = (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                i32,
+                i64,
+            );
+            let rows: Vec<ContactRow> = contacts::table
+                .select((
+                    contacts::jid,
+                    contacts::pn_jid,
+                    contacts::lid_jid,
+                    contacts::full_name,
+                    contacts::first_name,
+                    contacts::push_name,
+                    contacts::business_name,
+                    contacts::in_address_book,
+                    contacts::updated_at,
+                ))
+                .filter(contacts::device_id.eq(device_id))
+                .load(&mut conn)
+                .map_err(|e| StoreError::Database(Box::new(e)))?;
+            Ok(rows
+                .into_iter()
+                .map(
+                    |(
+                        jid,
+                        pn_jid,
+                        lid_jid,
+                        full_name,
+                        first_name,
+                        push_name,
+                        business_name,
+                        in_address_book,
+                        updated_at,
+                    )| StoredContact {
+                        jid,
+                        pn_jid,
+                        lid_jid,
+                        full_name,
+                        first_name,
+                        push_name,
+                        business_name,
+                        in_address_book: in_address_book != 0,
+                        updated_at,
+                    },
+                )
+                .collect())
+        })
+        .await
+        .map_err(|e| StoreError::Database(Box::new(e)))?
+    }
+
+    async fn has_synced_contacts(&self) -> Result<bool> {
+        let pool = self.pool.clone();
+        let device_id = self.device_id;
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut conn = pool
+                .get()
+                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let synced: Option<i64> = contacts_sync_state::table
+                .select(contacts_sync_state::synced_at)
+                .filter(contacts_sync_state::device_id.eq(device_id))
+                .first(&mut conn)
+                .optional()
+                .map_err(|e| StoreError::Database(Box::new(e)))?;
+            Ok(synced.is_some())
+        })
+        .await
+        .map_err(|e| StoreError::Database(Box::new(e)))?
+    }
+
+    async fn set_contacts_synced(&self, synced: bool) -> Result<()> {
+        let device_id = self.device_id;
+        let now = wacore::time::now_secs();
+        self.with_retry("set_contacts_synced", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                if synced {
+                    diesel::replace_into(contacts_sync_state::table)
+                        .values((
+                            contacts_sync_state::device_id.eq(device_id),
+                            contacts_sync_state::synced_at.eq(now),
+                        ))
+                        .execute(conn)?;
+                } else {
+                    diesel::delete(
+                        contacts_sync_state::table
+                            .filter(contacts_sync_state::device_id.eq(device_id)),
+                    )
+                    .execute(conn)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+fn upsert_contacts_in_tx(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    entries: &[StoredContact],
+) -> std::result::Result<(), DieselError> {
+    type ExistingRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    for entry in entries {
+        let existing: Option<ExistingRow> = contacts::table
+            .select((
+                contacts::pn_jid,
+                contacts::lid_jid,
+                contacts::push_name,
+                contacts::business_name,
+            ))
+            .filter(contacts::jid.eq(&entry.jid))
+            .filter(contacts::device_id.eq(device_id))
+            .first(conn)
+            .optional()?;
+        let (pn_jid, lid_jid, push_name, business_name) = match existing {
+            Some((ex_pn, ex_lid, ex_push, ex_biz)) => (
+                entry
+                    .pn_jid
+                    .as_deref()
+                    .or(ex_pn.as_deref())
+                    .map(ToOwned::to_owned),
+                entry
+                    .lid_jid
+                    .as_deref()
+                    .or(ex_lid.as_deref())
+                    .map(ToOwned::to_owned),
+                entry
+                    .push_name
+                    .as_deref()
+                    .or(ex_push.as_deref())
+                    .map(ToOwned::to_owned),
+                entry
+                    .business_name
+                    .as_deref()
+                    .or(ex_biz.as_deref())
+                    .map(ToOwned::to_owned),
+            ),
+            None => (
+                entry.pn_jid.clone(),
+                entry.lid_jid.clone(),
+                entry.push_name.clone(),
+                entry.business_name.clone(),
+            ),
+        };
+        diesel::replace_into(contacts::table)
+            .values((
+                contacts::jid.eq(&entry.jid),
+                contacts::pn_jid.eq(pn_jid.as_deref()),
+                contacts::lid_jid.eq(lid_jid.as_deref()),
+                contacts::full_name.eq(entry.full_name.as_deref()),
+                contacts::first_name.eq(entry.first_name.as_deref()),
+                contacts::push_name.eq(push_name.as_deref()),
+                contacts::business_name.eq(business_name.as_deref()),
+                contacts::in_address_book.eq(i32::from(entry.in_address_book)),
+                contacts::device_id.eq(device_id),
+                contacts::updated_at.eq(entry.updated_at),
+            ))
+            .execute(conn)?;
+    }
+    Ok(())
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -3116,6 +3555,115 @@ mod tests {
         assert!(
             reloaded.server_cert_chain.is_none(),
             "cleared chain must round-trip as None"
+        );
+    }
+
+    #[tokio::test]
+    async fn contacts_store_roundtrip_replace_push_name_and_sync_state() {
+        let db_name = format!(
+            "file:memdb_contacts_{}?mode=memory&cache=shared",
+            std::process::id()
+        );
+        let store = SqliteStore::new_for_device(&db_name, 1)
+            .await
+            .expect("create sqlite store");
+        assert!(!store.has_synced_contacts().await.expect("initial state"));
+
+        let alice = StoredContact {
+            jid: "628123456789@s.whatsapp.net".to_string(),
+            pn_jid: Some("628123456789@s.whatsapp.net".to_string()),
+            lid_jid: Some("100000012345678@lid".to_string()),
+            full_name: Some("Alice Santoso".to_string()),
+            first_name: Some("Alice".to_string()),
+            push_name: None,
+            business_name: None,
+            in_address_book: true,
+            updated_at: 100,
+        };
+        let bob = StoredContact {
+            jid: "628987654321@s.whatsapp.net".to_string(),
+            pn_jid: Some("628987654321@s.whatsapp.net".to_string()),
+            lid_jid: None,
+            full_name: Some("Bob".to_string()),
+            first_name: None,
+            push_name: None,
+            business_name: None,
+            in_address_book: true,
+            updated_at: 101,
+        };
+
+        store
+            .upsert_contacts(&[alice.clone(), bob.clone()])
+            .await
+            .expect("upsert contacts");
+        store
+            .update_contact_push_name("628123456789@s.whatsapp.net", None, None, "AlicePush", 102)
+            .await
+            .expect("update push name");
+        store
+            .update_contact_business_name("628987654321@s.whatsapp.net", Some("Bob Coffee"), 103)
+            .await
+            .expect("update business name");
+
+        // Snapshot replacement removes Bob from address book (keeping business_name)
+        // and preserves Alice's push_name.
+        store
+            .replace_address_book_contacts(std::slice::from_ref(&alice))
+            .await
+            .expect("replace snapshot");
+        store.set_contacts_synced(true).await.expect("mark synced");
+        assert!(store.has_synced_contacts().await.expect("synced state"));
+
+        let all = store.get_all_contacts().await.expect("get contacts");
+        assert_eq!(all.len(), 2);
+        let stored_alice = all
+            .iter()
+            .find(|c| c.jid == alice.jid)
+            .expect("alice exists");
+        assert_eq!(stored_alice.full_name.as_deref(), Some("Alice Santoso"));
+        assert_eq!(stored_alice.push_name.as_deref(), Some("AlicePush"));
+        assert!(stored_alice.in_address_book);
+
+        let stored_bob = all.iter().find(|c| c.jid == bob.jid).expect("bob exists");
+        assert!(stored_bob.full_name.is_none());
+        assert!(!stored_bob.in_address_book);
+        assert_eq!(stored_bob.business_name.as_deref(), Some("Bob Coffee"));
+
+        // Clearing Bob's business_name now deletes the row completely.
+        store
+            .update_contact_business_name("628987654321@s.whatsapp.net", None, 104)
+            .await
+            .expect("clear business name");
+        let all = store.get_all_contacts().await.expect("get contacts");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].jid, alice.jid);
+
+        // App-state MAC clear works per collection.
+        let macs = [AppStateMutationMAC {
+            index_mac: vec![1, 2, 3],
+            value_mac: vec![4, 5, 6],
+        }];
+        store
+            .put_mutation_macs("critical_unblock_low", 1, &macs)
+            .await
+            .expect("put macs");
+        assert!(
+            store
+                .get_mutation_mac("critical_unblock_low", &[1, 2, 3])
+                .await
+                .expect("get mac")
+                .is_some()
+        );
+        store
+            .clear_mutation_macs("critical_unblock_low")
+            .await
+            .expect("clear macs");
+        assert!(
+            store
+                .get_mutation_mac("critical_unblock_low", &[1, 2, 3])
+                .await
+                .expect("get mac")
+                .is_none()
         );
     }
 }

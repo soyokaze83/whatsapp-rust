@@ -426,6 +426,7 @@ pub enum Event {
     /// Group metadata/settings/participant change from w:gp2 notification.
     GroupUpdate(GroupUpdate),
     ContactUpdate(ContactUpdate),
+    ContactRemoved(ContactRemoved),
 
     /// Incoming `<call>` stanza from the server (offer, preaccept, accept,
     /// reject, terminate). Mirror of WA Web's inbound call signaling.
@@ -827,6 +828,14 @@ pub struct ContactUpdate {
     pub jid: Jid,
     pub timestamp: DateTime<Utc>,
     pub action: Box<wa::sync_action_value::ContactAction>,
+    pub from_full_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContactRemoved {
+    /// The contact removed from app state.
+    pub jid: Jid,
+    pub timestamp: DateTime<Utc>,
     pub from_full_sync: bool,
 }
 

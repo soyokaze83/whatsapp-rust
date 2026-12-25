@@ -149,6 +149,28 @@ diesel::table! {
 }
 
 diesel::table! {
+    contacts (jid, device_id) {
+        jid -> Text,
+        pn_jid -> Nullable<Text>,
+        lid_jid -> Nullable<Text>,
+        full_name -> Nullable<Text>,
+        first_name -> Nullable<Text>,
+        push_name -> Nullable<Text>,
+        business_name -> Nullable<Text>,
+        in_address_book -> Integer,
+        device_id -> Integer,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    contacts_sync_state (device_id) {
+        device_id -> Integer,
+        synced_at -> BigInt,
+    }
+}
+
+diesel::table! {
     sent_messages (chat_jid, message_id, device_id) {
         chat_jid -> Text,
         message_id -> Text,
@@ -163,6 +185,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     app_state_mutation_macs,
     app_state_versions,
     base_keys,
+    contacts,
+    contacts_sync_state,
     device,
     device_registry,
     identities,

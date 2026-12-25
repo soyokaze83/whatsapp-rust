@@ -364,6 +364,7 @@ impl Client {
             info.is_offline,
         )
         .await;
+        self.record_contact_push_name_from_message(&info).await;
         let sender_encryption_jid = self.resolve_encryption_jid(&info.source.sender).await;
 
         let unavailable_node = nr.get_optional_child("unavailable");

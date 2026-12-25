@@ -15,6 +15,16 @@ use wacore_binary::{Jid, JidExt};
 // Re-export types from wacore
 pub use wacore::iq::contacts::ProfilePicture;
 pub use wacore::iq::usync::{IsOnWhatsAppResult, UserInfo};
+pub use wacore::store::traits::{LidPnMappingEntry, StoredContact};
+
+/// Local snapshot of synced contacts, known PN/LID mappings, and own identity.
+#[derive(Debug, Clone)]
+pub struct ContactsSnapshot {
+    pub contacts: Vec<StoredContact>,
+    pub lid_pn_mappings: Vec<LidPnMappingEntry>,
+    pub own_pn: Option<Jid>,
+    pub own_lid: Option<Jid>,
+}
 
 pub struct Contacts<'a> {
     client: &'a Client,
@@ -191,6 +201,30 @@ impl<'a> Contacts<'a> {
             .collect();
         self.persist_lid_mappings(mappings).await;
         Ok(info)
+    }
+
+    /// Forces a full snapshot sync of `critical_unblock_low` to refresh the
+    /// persisted address-book contacts from WhatsApp.
+    pub async fn sync_contacts(&self) -> Result<()> {
+        self.client.sync_contacts_snapshot().await
+    }
+
+    /// Returns all persisted contacts alongside known LID-PN mappings and the
+    /// linked account's own JIDs. If an initial full contact snapshot has not
+    /// yet been recorded for this session, performs a one-time snapshot sync
+    /// before reading the store.
+    pub async fn list_contacts(&self) -> Result<ContactsSnapshot> {
+        self.client.ensure_contacts_synced().await?;
+        let backend = self.client.persistence_manager.backend();
+        let contacts = backend.get_all_contacts().await?;
+        let lid_pn_mappings = backend.get_all_lid_mappings().await?;
+        let device = self.client.persistence_manager.get_device_snapshot().await;
+        Ok(ContactsSnapshot {
+            contacts,
+            lid_pn_mappings,
+            own_pn: device.pn.clone(),
+            own_lid: device.lid.clone(),
+        })
     }
 }
 

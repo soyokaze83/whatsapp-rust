@@ -348,10 +348,11 @@ impl AppStateProcessor {
 
             new_mutations.extend(snapshot_result.mutations);
 
-            // Persist state and MACs
+            // Persist state and MACs (clear stale MACs before writing a fresh snapshot)
             self.backend
                 .set_version(collection_name, state.clone())
                 .await?;
+            self.backend.clear_mutation_macs(collection_name).await?;
             if !snapshot_result.mutation_macs.is_empty() {
                 self.backend
                     .put_mutation_macs(

@@ -50,6 +50,31 @@ pub struct TcTokenEntry {
     pub sender_timestamp: Option<i64>,
 }
 
+/// Persisted individual contact metadata learned from app-state sync
+/// (`ContactAction` / `LidContactAction`), incoming peer messages, and
+/// verified business notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredContact {
+    /// Canonical non-AD contact JID (`@s.whatsapp.net` or `@lid`).
+    pub jid: String,
+    /// Associated `@s.whatsapp.net` JID if known.
+    pub pn_jid: Option<String>,
+    /// Associated `@lid` JID if known.
+    pub lid_jid: Option<String>,
+    /// Saved contact full name from app-state sync.
+    pub full_name: Option<String>,
+    /// Saved contact first name from app-state sync.
+    pub first_name: Option<String>,
+    /// Contact's self-set WhatsApp push name observed on incoming messages.
+    pub push_name: Option<String>,
+    /// Verified business display name if observed.
+    pub business_name: Option<String>,
+    /// Whether this contact currently exists in the synced address book.
+    pub in_address_book: bool,
+    /// Unix timestamp (seconds) of the last update.
+    pub updated_at: i64,
+}
+
 /// Device information for registry tracking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -204,6 +229,11 @@ pub trait AppSyncStore: Send + Sync {
     /// Delete mutation MACs by their index MACs.
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()>;
 
+    /// Clear all stored mutation MACs for a collection before applying a fresh snapshot.
+    async fn clear_mutation_macs(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Get the most recently stored app state sync key ID.
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>>;
 }
@@ -334,6 +364,69 @@ pub trait ProtocolStore: Send + Sync {
 
     /// Delete sent messages older than cutoff (unix timestamp seconds). Returns count deleted.
     async fn delete_expired_sent_messages(&self, cutoff_timestamp: i64) -> Result<u32>;
+
+    // --- Contacts Store (synced address book + observed push/business names) ---
+
+    /// Upsert one address-book contact while preserving any observed push/business name.
+    async fn upsert_contact(&self, contact: &StoredContact) -> Result<()> {
+        self.upsert_contacts(std::slice::from_ref(contact)).await
+    }
+
+    /// Upsert a batch of address-book contacts while preserving observed push/business names.
+    async fn upsert_contacts(&self, _contacts: &[StoredContact]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Atomically replace address-book contact entries from a full snapshot while
+    /// preserving observed push/business names on surviving rows.
+    async fn replace_address_book_contacts(&self, _contacts: &[StoredContact]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Record a peer's observed push name (and optional PN/LID hints) without
+    /// altering saved address-book fields.
+    async fn update_contact_push_name(
+        &self,
+        _jid: &str,
+        _pn_jid: Option<&str>,
+        _lid_jid: Option<&str>,
+        _push_name: &str,
+        _updated_at: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Record or clear a contact's verified business name without altering saved
+    /// address-book fields.
+    async fn update_contact_business_name(
+        &self,
+        _jid: &str,
+        _business_name: Option<&str>,
+        _updated_at: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Clear saved address-book fields for `jid`, deleting the row if no
+    /// push/business name remains.
+    async fn remove_address_book_contact(&self, _jid: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return all persisted contacts for the current device.
+    async fn get_all_contacts(&self) -> Result<Vec<StoredContact>> {
+        Ok(Vec::new())
+    }
+
+    /// Return whether a full contacts snapshot has been persisted at least once.
+    async fn has_synced_contacts(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Record whether a full contacts snapshot has been persisted.
+    async fn set_contacts_synced(&self, _synced: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Device data persistence operations.

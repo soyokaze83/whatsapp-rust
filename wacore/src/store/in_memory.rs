@@ -60,6 +60,8 @@ struct InMemoryState {
     device_lists: HashMap<String, DeviceListRecord>,
     tc_tokens: HashMap<String, TcTokenEntry>,
     sent_messages: HashMap<SentMessageKey, SentMessageEntry>,
+    contacts: HashMap<String, StoredContact>,
+    contacts_synced: bool,
 
     // --- Device ---
     device: Option<Device>,
@@ -338,6 +340,12 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
+    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        let mut s = self.state.lock().await;
+        s.mutation_macs.retain(|(coll, _), _| coll != name);
+        Ok(())
+    }
+
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
         Ok(self.state.lock().await.latest_sync_key_id.clone())
     }
@@ -578,6 +586,175 @@ impl ProtocolStore for InMemoryBackend {
         s.sent_messages
             .retain(|_, entry| entry.timestamp >= cutoff_timestamp);
         Ok((before - s.sent_messages.len()) as u32)
+    }
+
+    async fn upsert_contacts(&self, contacts: &[StoredContact]) -> Result<()> {
+        let mut s = self.state.lock().await;
+        for incoming in contacts {
+            s.contacts
+                .entry(incoming.jid.clone())
+                .and_modify(|existing| {
+                    if incoming.pn_jid.is_some() {
+                        existing.pn_jid = incoming.pn_jid.clone();
+                    }
+                    if incoming.lid_jid.is_some() {
+                        existing.lid_jid = incoming.lid_jid.clone();
+                    }
+                    existing.full_name = incoming.full_name.clone();
+                    existing.first_name = incoming.first_name.clone();
+                    if incoming.push_name.is_some() {
+                        existing.push_name = incoming.push_name.clone();
+                    }
+                    if incoming.business_name.is_some() {
+                        existing.business_name = incoming.business_name.clone();
+                    }
+                    existing.in_address_book = incoming.in_address_book;
+                    existing.updated_at = incoming.updated_at;
+                })
+                .or_insert_with(|| incoming.clone());
+        }
+        Ok(())
+    }
+
+    async fn replace_address_book_contacts(&self, contacts: &[StoredContact]) -> Result<()> {
+        let mut s = self.state.lock().await;
+        s.contacts.retain(|_, entry| {
+            entry.in_address_book = false;
+            entry.full_name = None;
+            entry.first_name = None;
+            entry.push_name.is_some() || entry.business_name.is_some()
+        });
+        for incoming in contacts {
+            s.contacts
+                .entry(incoming.jid.clone())
+                .and_modify(|existing| {
+                    if incoming.pn_jid.is_some() {
+                        existing.pn_jid = incoming.pn_jid.clone();
+                    }
+                    if incoming.lid_jid.is_some() {
+                        existing.lid_jid = incoming.lid_jid.clone();
+                    }
+                    existing.full_name = incoming.full_name.clone();
+                    existing.first_name = incoming.first_name.clone();
+                    if incoming.push_name.is_some() {
+                        existing.push_name = incoming.push_name.clone();
+                    }
+                    if incoming.business_name.is_some() {
+                        existing.business_name = incoming.business_name.clone();
+                    }
+                    existing.in_address_book = incoming.in_address_book;
+                    existing.updated_at = incoming.updated_at;
+                })
+                .or_insert_with(|| incoming.clone());
+        }
+        Ok(())
+    }
+
+    async fn update_contact_push_name(
+        &self,
+        jid: &str,
+        pn_jid: Option<&str>,
+        lid_jid: Option<&str>,
+        push_name: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        s.contacts
+            .entry(jid.to_string())
+            .and_modify(|existing| {
+                if let Some(pn) = pn_jid {
+                    existing.pn_jid = Some(pn.to_string());
+                }
+                if let Some(lid) = lid_jid {
+                    existing.lid_jid = Some(lid.to_string());
+                }
+                existing.push_name = Some(push_name.to_string());
+                existing.updated_at = updated_at;
+            })
+            .or_insert_with(|| StoredContact {
+                jid: jid.to_string(),
+                pn_jid: pn_jid.map(ToOwned::to_owned),
+                lid_jid: lid_jid.map(ToOwned::to_owned),
+                full_name: None,
+                first_name: None,
+                push_name: Some(push_name.to_string()),
+                business_name: None,
+                in_address_book: false,
+                updated_at,
+            });
+        Ok(())
+    }
+
+    async fn update_contact_business_name(
+        &self,
+        jid: &str,
+        business_name: Option<&str>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        match business_name {
+            Some(name) => {
+                s.contacts
+                    .entry(jid.to_string())
+                    .and_modify(|existing| {
+                        existing.business_name = Some(name.to_string());
+                        existing.updated_at = updated_at;
+                    })
+                    .or_insert_with(|| StoredContact {
+                        jid: jid.to_string(),
+                        pn_jid: None,
+                        lid_jid: None,
+                        full_name: None,
+                        first_name: None,
+                        push_name: None,
+                        business_name: Some(name.to_string()),
+                        in_address_book: false,
+                        updated_at,
+                    });
+            }
+            None => {
+                let remove = if let Some(existing) = s.contacts.get_mut(jid) {
+                    existing.business_name = None;
+                    existing.updated_at = updated_at;
+                    !existing.in_address_book && existing.push_name.is_none()
+                } else {
+                    false
+                };
+                if remove {
+                    s.contacts.remove(jid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_address_book_contact(&self, jid: &str) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let remove = if let Some(existing) = s.contacts.get_mut(jid) {
+            existing.in_address_book = false;
+            existing.full_name = None;
+            existing.first_name = None;
+            existing.push_name.is_none() && existing.business_name.is_none()
+        } else {
+            false
+        };
+        if remove {
+            s.contacts.remove(jid);
+        }
+        Ok(())
+    }
+
+    async fn get_all_contacts(&self) -> Result<Vec<StoredContact>> {
+        Ok(self.state.lock().await.contacts.values().cloned().collect())
+    }
+
+    async fn has_synced_contacts(&self) -> Result<bool> {
+        Ok(self.state.lock().await.contacts_synced)
+    }
+
+    async fn set_contacts_synced(&self, synced: bool) -> Result<()> {
+        self.state.lock().await.contacts_synced = synced;
+        Ok(())
     }
 }
 

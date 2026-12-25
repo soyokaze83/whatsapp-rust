@@ -810,6 +810,22 @@ async fn handle_business_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
     match notification.notification_type {
         wacore::stanza::business::BusinessNotificationType::RemoveJid
         | wacore::stanza::business::BusinessNotificationType::RemoveHash => {
+            let target = notification.jid.as_ref().unwrap_or(&notification.from);
+            if target.is_pn() || target.is_lid() {
+                let target_jid = target.to_non_ad().to_string();
+                let updated_at = wacore::time::now_secs();
+                if let Err(e) = client
+                    .persistence_manager
+                    .backend()
+                    .update_contact_business_name(&target_jid, None, updated_at)
+                    .await
+                {
+                    warn!(
+                        target: "Client/Business",
+                        "Failed to clear contact business name: {e}"
+                    );
+                }
+            }
             info!(
                 target: "Client/Business",
                 "Contact {} is no longer a business account",
@@ -823,6 +839,23 @@ async fn handle_business_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
                 .as_ref()
                 .and_then(|vn| vn.name.as_ref())
             {
+                let target = notification.jid.as_ref().unwrap_or(&notification.from);
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && (target.is_pn() || target.is_lid()) {
+                    let target_jid = target.to_non_ad().to_string();
+                    let updated_at = wacore::time::now_secs();
+                    if let Err(e) = client
+                        .persistence_manager
+                        .backend()
+                        .update_contact_business_name(&target_jid, Some(trimmed), updated_at)
+                        .await
+                    {
+                        warn!(
+                            target: "Client/Business",
+                            "Failed to persist contact business name: {e}"
+                        );
+                    }
+                }
                 info!(
                     target: "Client/Business",
                     "Contact {} verified business name: {}",
